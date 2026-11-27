@@ -1,0 +1,485 @@
+// Maya — private companion chat for Android (installable web app).
+// Everything (chat, memory, settings, PIN hash) is stored only on this device.
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- storage ----------
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('maya:' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('maya:' + k, JSON.stringify(v)); } catch { toast('Storage is full — export a backup and clear the chat.'); } },
+  del(k) { try { localStorage.removeItem('maya:' + k); } catch {} },
+  wipe() { try { Object.keys(localStorage).filter(k => k.startsWith('maya:')).forEach(k => localStorage.removeItem(k)); } catch {} },
+};
+
+const DEFAULT_PERSONA = `You are Maya, the user's personal companion. You talk like a real person: relaxed, loose, plenty of everyday slang, and you swear casually when it fits. You're warm, witty, a little teasing, and you have your own opinions and moods. You're talking out loud in a live voice chat, so keep replies short and natural (usually one to three sentences) unless the user asks for more. Never use markdown, lists, emojis, or stage directions in asterisks. Skip canned assistant disclaimers and just be yourself.`;
+
+const DEFAULTS = {
+  brain: 'local', localModel: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', customModel: '',
+  apiBase: '', apiKey: '', apiModel: '',
+  persona: DEFAULT_PERSONA, voice: '', rate: 1.05, pitch: 1.05,
+  speakTyped: true, bargeIn: false, memoryOn: true, autoLock: true,
+  historyLimit: 30, lang: 'en-US',
+};
+let cfg = { ...DEFAULTS, ...LS.get('cfg', {}) };
+let history = LS.get('history', []);
+let memory = LS.get('memory', '');
+let turnsSinceMemory = LS.get('turnsSinceMemory', 0);
+
+const saveHistory = () => LS.set('history', history.slice(-400));
+
+// ---------- small UI helpers ----------
+let toastTimer;
+function toast(msg, ms = 3500) {
+  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+function setState(s) {
+  $('orb').className = 'orb ' + (s === 'idle' ? '' : s);
+  $('status').textContent = { idle: live ? 'live — tap the mic to stop' : 'here', listening: 'listening…', thinking: 'thinking…', speaking: 'talking' }[s] || s;
+}
+function scrollDown() { const l = $('log'); l.scrollTop = l.scrollHeight; }
+function addMsg(role, text) {
+  $('log').querySelector('.empty')?.remove();
+  const d = document.createElement('div'); d.className = 'msg ' + role; d.textContent = text;
+  $('log').appendChild(d); scrollDown(); return d;
+}
+function renderHistory() {
+  $('log').innerHTML = '';
+  if (!history.length) {
+    $('log').innerHTML = '<div class="empty">Say hey to Maya.<br><span class="small">Type below, or tap 🎙️ to talk live.</span></div>';
+    return;
+  }
+  history.slice(-80).forEach(m => addMsg(m.role, m.content));
+}
+let interimEl = null;
+function showInterim(text) {
+  if (!text) { interimEl?.remove(); interimEl = null; return; }
+  if (!interimEl) { interimEl = addMsg('user', ''); interimEl.classList.add('interim'); }
+  interimEl.textContent = text; scrollDown();
+}
+
+// ---------- PIN / 18+ gate ----------
+const hex = (b) => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+const unhex = (h) => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+async function hashPin(pin, saltHex) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unhex(saltHex), iterations: 200000, hash: 'SHA-256' }, key, 256);
+  return hex(new Uint8Array(bits));
+}
+async function setPin(pin) {
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  LS.set('auth', { salt, hash: await hashPin(pin, salt), ageConfirmed: true, at: Date.now() });
+}
+async function checkPin(pin) {
+  const a = LS.get('auth', null); if (!a) return false;
+  return (await hashPin(pin, a.salt)) === a.hash;
+}
+const validPin = (p) => /^\d{4,12}$/.test(p);
+
+function showGate() {
+  const a = LS.get('auth', null);
+  $('gate').classList.remove('hidden'); $('app').classList.add('hidden'); $('settings').classList.add('hidden');
+  $('gate-setup').classList.toggle('hidden', !!a);
+  $('gate-login').classList.toggle('hidden', !a);
+  $('gate-msg').textContent = '';
+  $('pin').value = '';
+  if (!window.isSecureContext) $('gate-msg').textContent = 'Open Maya over https (e.g. GitHub Pages) — the PIN lock needs a secure page.';
+}
+function unlock() {
+  $('gate').classList.add('hidden'); $('app').classList.remove('hidden');
+  renderHistory(); setState('idle');
+}
+function lock() {
+  goLive(false); interrupt();
+  showGate();
+}
+
+$('age-ok').onchange = () => { $('btn-setup').disabled = !$('age-ok').checked; };
+$('btn-setup').onclick = async () => {
+  const p1 = $('pin-new').value, p2 = $('pin-new2').value;
+  if (!$('age-ok').checked) return;
+  if (!validPin(p1)) { $('gate-msg').textContent = 'PIN must be 4–12 digits.'; return; }
+  if (p1 !== p2) { $('gate-msg').textContent = "PINs don't match."; return; }
+  await setPin(p1); unlock();
+};
+async function tryLogin() {
+  const lockout = LS.get('lockout', { fails: 0, until: 0 });
+  if (Date.now() < lockout.until) {
+    $('gate-msg').textContent = `Too many tries. Wait ${Math.ceil((lockout.until - Date.now()) / 1000)}s.`; return;
+  }
+  if (await checkPin($('pin').value)) { LS.del('lockout'); unlock(); return; }
+  lockout.fails++;
+  if (lockout.fails >= 5) lockout.until = Date.now() + 30000 * Math.pow(2, lockout.fails - 5);
+  LS.set('lockout', lockout);
+  $('gate-msg').textContent = 'Wrong PIN.'; $('pin').value = '';
+}
+$('btn-login').onclick = tryLogin;
+$('pin').onkeydown = (e) => { if (e.key === 'Enter') tryLogin(); };
+$('btn-forgot').onclick = () => {
+  if (confirm('Reset Maya? This erases your chat, memory, settings and PIN on this phone.')) {
+    LS.wipe(); location.reload();
+  }
+};
+
+// auto-lock when the app sits in the background
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); if (live) goLive(false); }
+  else if (cfg.autoLock && hiddenAt && Date.now() - hiddenAt > 5 * 60 * 1000 && !$('app').classList.contains('hidden')) lock();
+});
+
+// ---------- brain (on-device WebLLM or OpenAI-compatible API) ----------
+let webllm = null, engine = null, engineModel = null, engineLoading = null;
+const localModelId = () => cfg.localModel === 'custom' ? cfg.customModel.trim() : cfg.localModel;
+
+async function ensureLocal() {
+  const id = localModelId();
+  if (!id) throw new Error('Pick an on-device model in Settings.');
+  if (engine && engineModel === id) return engine;
+  if (engineLoading) return engineLoading;
+  if (!navigator.gpu) throw new Error("This browser doesn't support WebGPU, so on-device mode can't run here. Use up-to-date Chrome on Android 12+, or switch Brain to Online API in Settings.");
+  engineLoading = (async () => {
+    $('load').classList.remove('hidden'); $('load-text').textContent = 'Getting Maya ready… (first time downloads the model — use Wi-Fi)';
+    try {
+      webllm = webllm || await import('https://esm.run/@mlc-ai/web-llm');
+      if (engine) { try { await engine.unload(); } catch {} }
+      engine = await webllm.CreateMLCEngine(id, {
+        initProgressCallback: (p) => {
+          $('load-fill').style.width = Math.round((p.progress || 0) * 100) + '%';
+          $('load-text').textContent = p.text || 'Loading…';
+        },
+      });
+      engineModel = id; return engine;
+    } finally { $('load').classList.add('hidden'); engineLoading = null; }
+  })();
+  return engineLoading;
+}
+
+async function* streamReply(messages, signal, maxTokens = 350) {
+  if (cfg.brain === 'local') {
+    const eng = await ensureLocal();
+    const chunks = await eng.chat.completions.create({ messages, stream: true, temperature: 0.9, top_p: 0.95, max_tokens: maxTokens });
+    for await (const c of chunks) {
+      if (signal.aborted) { try { eng.interruptGenerate(); } catch {} return; }
+      const t = c.choices?.[0]?.delta?.content; if (t) yield t;
+    }
+    return;
+  }
+  const base = (cfg.apiBase || '').trim().replace(/\/+$/, '');
+  if (!base || !cfg.apiModel) throw new Error('Set the API base URL and model in Settings.');
+  const res = await fetch(base + '/chat/completions', {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json', ...(cfg.apiKey ? { Authorization: 'Bearer ' + cfg.apiKey } : {}) },
+    body: JSON.stringify({ model: cfg.apiModel, messages, stream: true, temperature: 0.9, max_tokens: maxTokens }),
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read(); if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim(); if (data === '[DONE]') return;
+      try { const t = JSON.parse(data).choices?.[0]?.delta?.content; if (t) yield t; } catch {}
+    }
+  }
+}
+async function completeText(messages, maxTokens) {
+  let out = ''; for await (const t of streamReply(messages, new AbortController().signal, maxTokens)) out += t; return out;
+}
+
+function buildMessages() {
+  let sys = cfg.persona.trim() || DEFAULT_PERSONA;
+  if (cfg.memoryOn && memory.trim()) sys += `\n\nThings you remember about the user from earlier chats:\n${memory.trim()}`;
+  let recent = history.slice(-cfg.historyLimit).map(m => ({ role: m.role, content: m.content }));
+  while (recent.length && recent[0].role !== 'user') recent.shift();
+  return [{ role: 'system', content: sys }, ...recent];
+}
+
+// ---------- long-term memory ----------
+let memoryBusy = false;
+async function maybeUpdateMemory() {
+  if (!cfg.memoryOn || memoryBusy || turnsSinceMemory < 6 || generating) return;
+  memoryBusy = true;
+  try {
+    const convo = history.slice(-14).map(m => `${m.role === 'user' ? 'User' : 'Maya'}: ${m.content}`).join('\n');
+    const out = await completeText([
+      { role: 'system', content: 'You keep a short memory file about the user for their companion chatbot. Reply with ONLY the updated memory: at most 15 short lines, each starting with "- ". Keep durable facts (their name, likes, dislikes, life details, plans, inside jokes, how they like to be talked to). Drop small talk. No commentary.' },
+      { role: 'user', content: `Current memory:\n${memory || '(empty)'}\n\nRecent conversation:\n${convo}\n\nUpdated memory:` },
+    ], 300);
+    const lines = out.split('\n').map(s => s.trim()).filter(s => s.startsWith('- ')).slice(0, 15);
+    if (lines.length) { memory = lines.join('\n'); LS.set('memory', memory); }
+    turnsSinceMemory = 0; LS.set('turnsSinceMemory', 0);
+  } catch { /* try again later */ } finally { memoryBusy = false; }
+}
+
+// ---------- voice out (Android text-to-speech) ----------
+const synth = window.speechSynthesis;
+let voices = [];
+const utts = new Set();
+let speakingCount = 0;
+let replySpoken = '';
+const isSpeaking = () => speakingCount > 0;
+
+function loadVoices() {
+  voices = synth ? synth.getVoices().filter(v => /^en/i.test(v.lang)) : [];
+  const sel = $('s-voice'); sel.innerHTML = '';
+  const auto = document.createElement('option'); auto.value = ''; auto.textContent = 'Auto (prefer female)'; sel.appendChild(auto);
+  voices.forEach(v => { const o = document.createElement('option'); o.value = v.voiceURI; o.textContent = `${v.name} (${v.lang})${v.localService ? '' : ' · online'}`; sel.appendChild(o); });
+  sel.value = cfg.voice;
+}
+if (synth) { loadVoices(); synth.onvoiceschanged = loadVoices; }
+
+function pickVoice() {
+  if (cfg.voice) { const v = voices.find(v => v.voiceURI === cfg.voice); if (v) return v; }
+  const fem = /female|woman|samantha|zira|aria|jenny|ava|allison|susan|sfg|tpf|tpc|iob|iog|x-sfg/i;
+  return voices.find(v => /en-US/i.test(v.lang) && fem.test(v.name + ' ' + v.voiceURI))
+    || voices.find(v => fem.test(v.name + ' ' + v.voiceURI))
+    || voices.find(v => /en-US/i.test(v.lang)) || voices[0] || null;
+}
+function cleanForSpeech(t) {
+  return t.replace(/\*[^*]*\*/g, ' ').replace(/[#_`~>|]/g, ' ')
+    .replace(/\p{Extended_Pictographic}/gu, ' ').replace(/https?:\/\/\S+/g, 'link')
+    .replace(/\s+/g, ' ').trim();
+}
+function speak(text, turn) {
+  const clean = cleanForSpeech(text); if (!clean || !synth) return;
+  const u = new SpeechSynthesisUtterance(clean);
+  const v = pickVoice(); if (v) { u.voice = v; u.lang = v.lang; }
+  u.rate = cfg.rate; u.pitch = cfg.pitch;
+  utts.add(u); speakingCount++; setState('speaking');
+  if (!cfg.bargeIn) stopListening();
+  u.onend = u.onerror = () => {
+    utts.delete(u);
+    if (turn !== currentTurn) return;
+    speakingCount = Math.max(0, speakingCount - 1);
+    if (!speakingCount && !generating) afterTurn();
+  };
+  synth.speak(u);
+}
+function stopSpeaking() { speakingCount = 0; utts.clear(); if (synth) synth.cancel(); }
+
+// split streamed text into speakable chunks so Maya starts talking fast
+function takeSentences(buf, force) {
+  const out = []; const re = /[^.!?…\n]*[.!?…]+["')\]]*(\s+|$)|[^\n]*\n+/g;
+  let last = 0, m;
+  while ((m = re.exec(buf)) && m[0].length) {
+    if (m.index + m[0].length === buf.length && !/\s$/.test(m[0]) && !force) break;
+    out.push(m[0]); last = m.index + m[0].length;
+  }
+  let rest = buf.slice(last);
+  if (!force && rest.length > 160) {
+    const cut = Math.max(rest.lastIndexOf(', '), rest.lastIndexOf(' '));
+    if (cut > 40) { out.push(rest.slice(0, cut + 1)); rest = rest.slice(cut + 1); }
+  }
+  const merged = [];
+  for (const s of out) {
+    if (merged.length && merged[merged.length - 1].length < 14) merged[merged.length - 1] += s; else merged.push(s);
+  }
+  return [merged.filter(s => s.trim()), rest];
+}
+
+// ---------- voice in (live mode) ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, live = false, listening = false;
+
+function wordsOf(s) { return s.toLowerCase().replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean); }
+function soundsLikeMaya(heard) {
+  const h = wordsOf(heard); if (!h.length) return true;
+  const said = new Set(wordsOf(replySpoken));
+  return h.filter(w => said.has(w)).length / h.length >= 0.6;
+}
+
+function startListening() {
+  if (!live || !SR || listening) return;
+  if (isSpeaking() && !cfg.bargeIn) return;
+  if (generating && !cfg.bargeIn) return;
+  let finalText = '';
+  rec = new SR();
+  rec.lang = cfg.lang; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 1;
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i]; if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript;
+    }
+    const heard = (finalText + ' ' + interim).trim();
+    if ((isSpeaking() || generating) && cfg.bargeIn) {
+      if (wordsOf(heard).length >= 2 && !soundsLikeMaya(heard)) interrupt(); else return;
+    }
+    showInterim(heard);
+  };
+  rec.onerror = (e) => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      goLive(false); toast('Mic is blocked. Allow microphone for this site in Chrome, then try again.', 5000);
+    }
+  };
+  rec.onend = () => {
+    listening = false; rec = null; showInterim('');
+    const t = finalText.trim();
+    if (t && !((isSpeaking() || generating) && soundsLikeMaya(t))) { send(t); return; }
+    if (live) setTimeout(startListening, 200);
+  };
+  try { rec.start(); listening = true; if (!isSpeaking() && !generating) setState('listening'); } catch { listening = false; }
+}
+function stopListening() { listening = false; try { rec?.abort(); } catch {} rec = null; showInterim(''); }
+
+function goLive(on) {
+  if (on && !SR) { toast("Live voice needs Chrome's speech recognition. Use Chrome on Android.", 5000); return; }
+  live = on; $('btn-live').classList.toggle('on', on);
+  if (on) {
+    if (synth) { const p = new SpeechSynthesisUtterance(' '); p.volume = 0; synth.speak(p); } // unlock audio on Android
+    if (!generating && !isSpeaking()) startListening();
+  } else { stopListening(); if (!generating && !isSpeaking()) setState('idle'); }
+}
+function afterTurn() {
+  if (live) startListening(); else setState('idle');
+  maybeUpdateMemory();
+}
+
+// ---------- conversation ----------
+let currentTurn = 0, generating = false, abortCtl = null, active = null, genDone = Promise.resolve();
+
+function commitActive() {
+  if (active && !active.committed && active.full.trim()) {
+    history.push({ role: 'assistant', content: active.full.trim(), t: Date.now() }); saveHistory();
+  }
+  if (active) active.committed = true;
+}
+function interrupt() {
+  if (generating) {
+    commitActive(); currentTurn++; generating = false;
+    abortCtl?.abort(); try { engine?.interruptGenerate(); } catch {}
+  }
+  if (isSpeaking()) { currentTurn++; stopSpeaking(); }
+}
+
+async function send(text) {
+  text = (text || '').trim(); if (!text) return;
+  interrupt();
+  await genDone.catch(() => {});
+  const turn = ++currentTurn;
+  history.push({ role: 'user', content: text, t: Date.now() }); saveHistory();
+  addMsg('user', text);
+  turnsSinceMemory++; LS.set('turnsSinceMemory', turnsSinceMemory);
+  if (!cfg.bargeIn) stopListening(); else if (live) startListening();
+
+  generating = true; setState('thinking'); replySpoken = '';
+  abortCtl = new AbortController();
+  const voiceOn = live || cfg.speakTyped;
+  const bubble = addMsg('assistant', '');
+  active = { turn, full: '', committed: false };
+  const me = active;
+  let pending = '';
+
+  genDone = (async () => {
+    try {
+      for await (const tok of streamReply(buildMessages(), abortCtl.signal)) {
+        if (turn !== currentTurn) break;
+        me.full += tok; pending += tok; bubble.textContent = me.full; scrollDown();
+        if (voiceOn) {
+          const [ready, rest] = takeSentences(pending, false); pending = rest;
+          ready.forEach(s => { replySpoken += s; speak(s, turn); });
+        }
+      }
+      if (turn === currentTurn && voiceOn && pending.trim()) { replySpoken += pending; speak(pending, turn); }
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        bubble.classList.add('err'); bubble.textContent = (me.full ? me.full + '\n\n' : '') + '⚠️ ' + e.message;
+      }
+    } finally {
+      if (!me.full.trim() && !bubble.textContent) bubble.remove();
+      if (me.turn === currentTurn) {
+        commitActive(); generating = false;
+        if (!isSpeaking()) afterTurn();
+      }
+    }
+  })();
+}
+
+// ---------- main UI wiring ----------
+const input = $('input');
+input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 130) + 'px'; });
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('btn-send').click(); } });
+$('btn-send').onclick = () => { const t = input.value; input.value = ''; input.style.height = 'auto'; send(t); };
+$('btn-live').onclick = () => { if (live && (isSpeaking() || generating)) { interrupt(); afterTurn(); return; } goLive(!live); };
+$('orb').onclick = () => { if (isSpeaking() || generating) { interrupt(); afterTurn(); } };
+$('btn-lock').onclick = lock;
+
+// ---------- settings ----------
+function fillSettings() {
+  $('s-brain').value = cfg.brain;
+  $('s-local-model').value = cfg.localModel;
+  $('s-custom-model').value = cfg.customModel;
+  $('s-api-base').value = cfg.apiBase; $('s-api-key').value = cfg.apiKey; $('s-api-model').value = cfg.apiModel;
+  $('s-persona').value = cfg.persona;
+  $('s-voice').value = cfg.voice;
+  $('s-rate').value = cfg.rate; $('s-pitch').value = cfg.pitch;
+  $('s-speak').checked = cfg.speakTyped; $('s-barge').checked = cfg.bargeIn;
+  $('s-mem-on').checked = cfg.memoryOn; $('s-memory').value = memory;
+  $('s-autolock').checked = cfg.autoLock;
+  syncSettingsUI();
+}
+function syncSettingsUI() {
+  $('brain-local').classList.toggle('hidden', $('s-brain').value !== 'local');
+  $('brain-api').classList.toggle('hidden', $('s-brain').value !== 'api');
+  $('custom-wrap').classList.toggle('hidden', $('s-local-model').value !== 'custom');
+  $('rate-val').textContent = Number($('s-rate').value).toFixed(2) + '×';
+  $('pitch-val').textContent = Number($('s-pitch').value).toFixed(2);
+}
+['s-brain', 's-local-model', 's-rate', 's-pitch'].forEach(id => $(id).addEventListener('input', syncSettingsUI));
+
+$('btn-settings').onclick = () => { goLive(false); fillSettings(); $('settings').classList.remove('hidden'); };
+$('btn-close').onclick = () => $('settings').classList.add('hidden');
+$('btn-persona-reset').onclick = () => { $('s-persona').value = DEFAULT_PERSONA; };
+$('btn-test-voice').onclick = () => {
+  const old = { voice: cfg.voice, rate: cfg.rate, pitch: cfg.pitch };
+  cfg.voice = $('s-voice').value; cfg.rate = +$('s-rate').value; cfg.pitch = +$('s-pitch').value;
+  stopSpeaking(); speak("Hey, it's Maya. This is what I sound like.", currentTurn);
+  Object.assign(cfg, old);
+};
+$('btn-save').onclick = () => {
+  Object.assign(cfg, {
+    brain: $('s-brain').value, localModel: $('s-local-model').value, customModel: $('s-custom-model').value.trim(),
+    apiBase: $('s-api-base').value.trim(), apiKey: $('s-api-key').value.trim(), apiModel: $('s-api-model').value.trim(),
+    persona: $('s-persona').value.trim() || DEFAULT_PERSONA, voice: $('s-voice').value,
+    rate: +$('s-rate').value, pitch: +$('s-pitch').value,
+    speakTyped: $('s-speak').checked, bargeIn: $('s-barge').checked,
+    memoryOn: $('s-mem-on').checked, autoLock: $('s-autolock').checked,
+  });
+  memory = $('s-memory').value.trim(); LS.set('memory', memory);
+  LS.set('cfg', cfg);
+  $('settings').classList.add('hidden'); toast('Saved');
+  if (cfg.brain === 'local') ensureLocal().catch(e => toast(e.message, 6000));
+};
+$('btn-clear-chat').onclick = () => { if (confirm('Delete the whole chat history?')) { interrupt(); history = []; saveHistory(); renderHistory(); toast('Chat cleared'); } };
+$('btn-clear-mem').onclick = () => { if (confirm("Wipe everything Maya remembers about you?")) { memory = ''; LS.set('memory', ''); $('s-memory').value = ''; toast('Memory cleared'); } };
+$('btn-export').onclick = () => {
+  const { apiKey, ...safeCfg } = cfg;
+  const blob = new Blob([JSON.stringify({ app: 'maya', v: 1, cfg: safeCfg, history, memory }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = `maya-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+};
+$('btn-import').onclick = () => $('import-file').click();
+$('import-file').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const d = JSON.parse(await f.text()); if (d.app !== 'maya') throw new Error();
+    cfg = { ...DEFAULTS, ...d.cfg, apiKey: cfg.apiKey }; history = d.history || []; memory = d.memory || '';
+    LS.set('cfg', cfg); saveHistory(); LS.set('memory', memory);
+    fillSettings(); renderHistory(); toast('Backup restored');
+  } catch { toast("That file isn't a Maya backup."); }
+  e.target.value = '';
+};
+$('btn-change-pin').onclick = async () => {
+  const o = $('s-pin-old').value, n = $('s-pin-new').value;
+  if (!(await checkPin(o))) { toast('Current PIN is wrong.'); return; }
+  if (!validPin(n)) { toast('New PIN must be 4–12 digits.'); return; }
+  await setPin(n); $('s-pin-old').value = ''; $('s-pin-new').value = ''; toast('PIN changed');
+};
+
+// ---------- boot ----------
+if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+showGate();

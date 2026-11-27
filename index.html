@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0e0b14">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Maya</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root {
+    --bg: #0e0b14; --panel: #17121f; --panel2: #211a2c; --line: #2e2540;
+    --text: #f2ecf7; --muted: #a395b5; --accent: #ff5fa2; --accent2: #9b6bff;
+    --user: #3a2a55; --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+  .muted { color: var(--muted); } .small { font-size: 13px; }
+  .screen { position: fixed; inset: 0; display: flex; flex-direction: column; }
+  .center { align-items: center; justify-content: center; padding: 24px; }
+  .card { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 22px; padding: 28px 22px; text-align: center; }
+  .card h1 { margin: 12px 0 4px; font-size: 30px; letter-spacing: .5px; }
+  .card input[type=password] { width: 100%; margin-top: 12px; padding: 14px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--panel2); text-align: center; font-size: 18px; letter-spacing: 4px; }
+  .check { display: flex; gap: 10px; align-items: center; justify-content: center; margin: 14px 0 4px; }
+  .check input { width: 20px; height: 20px; accent-color: var(--accent); }
+  .primary { width: 100%; margin-top: 16px; padding: 14px; border: 0; border-radius: 14px; font-weight: 600;
+    background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; }
+  .primary:disabled { opacity: .45; }
+  .link { background: none; border: 0; color: var(--muted); margin-top: 14px; text-decoration: underline; }
+  .err { color: var(--err); min-height: 20px; margin: 12px 0 0; font-size: 14px; }
+
+  /* orb */
+  .orb { width: 44px; height: 44px; border-radius: 50%; flex: none;
+    background: radial-gradient(circle at 35% 30%, #ffc2dc, var(--accent) 45%, var(--accent2) 100%);
+    box-shadow: 0 0 18px #ff5fa255; transition: transform .2s; }
+  .orb.big { width: 84px; height: 84px; margin: 0 auto; }
+  .orb.listening { animation: pulse 1.4s ease-in-out infinite; }
+  .orb.thinking { animation: spin 1.2s linear infinite; background: conic-gradient(var(--accent), var(--accent2), var(--accent)); }
+  .orb.speaking { animation: talk .45s ease-in-out infinite alternate; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 #ff5fa288; } 50% { box-shadow: 0 0 0 12px #ff5fa200; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes talk { from { transform: scale(.94); } to { transform: scale(1.08); } }
+
+  /* app */
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: calc(10px + env(safe-area-inset-top)) 14px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .who { display: flex; align-items: center; gap: 12px; }
+  .name { font-weight: 700; font-size: 18px; }
+  .icon { background: none; border: 0; font-size: 22px; padding: 6px 8px; }
+  .load { padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .bar { height: 6px; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+  #load-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .3s; }
+  main { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 82%; padding: 10px 14px; border-radius: 18px; white-space: pre-wrap; word-wrap: break-word; }
+  .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 6px; }
+  .msg.assistant { align-self: flex-start; background: var(--panel2); border-bottom-left-radius: 6px; }
+  .msg.assistant:empty::after { content: "…"; color: var(--muted); }
+  .msg.err { color: var(--err); }
+  .msg.interim { opacity: .55; font-style: italic; }
+  .empty { margin: auto; text-align: center; color: var(--muted); padding: 20px; }
+  footer { display: flex; align-items: flex-end; gap: 8px; padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line); background: var(--panel); }
+  #input { flex: 1; resize: none; max-height: 130px; padding: 12px 14px; border-radius: 22px;
+    border: 1px solid var(--line); background: var(--panel2); outline: none; }
+  .round { width: 48px; height: 48px; flex: none; border-radius: 50%; border: 0; font-size: 20px; background: var(--panel2); }
+  .round.send { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; }
+  .round.live.on { background: var(--accent); box-shadow: 0 0 0 4px #ff5fa244; }
+  .toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); background: #000d; padding: 10px 16px;
+    border-radius: 12px; font-size: 14px; max-width: 90%; z-index: 50; text-align: center; }
+
+  /* settings */
+  .sheet { position: fixed; inset: 0; background: var(--bg); overflow-y: auto; z-index: 20;
+    padding: calc(12px + env(safe-area-inset-top)) 16px calc(30px + env(safe-area-inset-bottom)); }
+  .sheet h2 { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 10px; }
+  .sheet h3 { margin: 22px 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+  .field { margin: 10px 0; }
+  .field label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 5px; }
+  .field input, .field select, .field textarea { width: 100%; padding: 11px 12px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--panel2); }
+  .field textarea { min-height: 120px; resize: vertical; }
+  .field input[type=range] { padding: 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn { padding: 10px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel2); }
+  .btn.danger { border-color: #5a2a33; color: var(--err); }
+  .toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; }
+  .toggle input { width: 22px; height: 22px; accent-color: var(--accent); }
+  .hint { font-size: 13px; color: var(--muted); margin: 4px 0 0; }
+</style>
+</head>
+<body>
+
+<!-- 18+ gate / PIN lock -->
+<div id="gate" class="screen center">
+  <div class="card">
+    <div class="orb big"></div>
+    <h1>Maya</h1>
+    <div id="gate-setup" class="hidden">
+      <p class="muted">Maya is for adults only.</p>
+      <label class="check"><input type="checkbox" id="age-ok"> I confirm I'm 18 or older</label>
+      <input id="pin-new" type="password" inputmode="numeric" placeholder="Create PIN" autocomplete="off">
+      <input id="pin-new2" type="password" inputmode="numeric" placeholder="Confirm PIN" autocomplete="off">
+      <button id="btn-setup" class="primary" disabled>Let's go</button>
+    </div>
+    <div id="gate-login" class="hidden">
+      <input id="pin" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off">
+      <button id="btn-login" class="primary">Unlock</button>
+      <button id="btn-forgot" class="link">Forgot PIN? Reset Maya</button>
+    </div>
+    <p id="gate-msg" class="err"></p>
+  </div>
+</div>
+
+<!-- main app -->
+<div id="app" class="screen hidden">
+  <header>
+    <div class="who">
+      <div id="orb" class="orb"></div>
+      <div><div class="name">Maya</div><div id="status" class="muted small">here</div></div>
+    </div>
+    <div>
+      <button id="btn-lock" class="icon" aria-label="Lock">🔒</button>
+      <button id="btn-settings" class="icon" aria-label="Settings">⚙️</button>
+    </div>
+  </header>
+  <div id="load" class="load hidden">
+    <div class="bar"><div id="load-fill"></div></div>
+    <div id="load-text" class="small muted" style="margin-top:6px"></div>
+  </div>
+  <main id="log"></main>
+  <footer>
+    <button id="btn-live" class="round live" aria-label="Go live">🎙️</button>
+    <textarea id="input" rows="1" placeholder="Talk to Maya…"></textarea>
+    <button id="btn-send" class="round send" aria-label="Send">➤</button>
+  </footer>
+</div>
+
+<!-- settings -->
+<div id="settings" class="sheet hidden">
+  <h2>Settings <button id="btn-close" class="icon" aria-label="Close">✕</button></h2>
+
+  <h3>Brain</h3>
+  <div class="field">
+    <label for="s-brain">Where Maya thinks</label>
+    <select id="s-brain">
+      <option value="local">On this phone (free, private, offline after download)</option>
+      <option value="api">Online API (any OpenAI-compatible endpoint)</option>
+    </select>
+  </div>
+  <div id="brain-local">
+    <div class="field">
+      <label for="s-local-model">On-device model</label>
+      <select id="s-local-model">
+        <option value="Llama-3.2-1B-Instruct-q4f16_1-MLC">Llama 3.2 1B (fastest, ~0.9 GB)</option>
+        <option value="Qwen2.5-1.5B-Instruct-q4f16_1-MLC">Qwen 2.5 1.5B (~1.1 GB)</option>
+        <option value="Llama-3.2-3B-Instruct-q4f16_1-MLC">Llama 3.2 3B (smarter, ~2.3 GB)</option>
+        <option value="custom">Custom model ID…</option>
+      </select>
+    </div>
+    <div class="field hidden" id="custom-wrap">
+      <label for="s-custom-model">Custom WebLLM model ID</label>
+      <input id="s-custom-model" placeholder="e.g. Phi-3.5-mini-instruct-q4f16_1-MLC">
+    </div>
+    <p class="hint">Needs Chrome on Android 12+ with WebGPU. The model downloads once over Wi-Fi, then runs offline.</p>
+  </div>
+  <div id="brain-api" class="hidden">
+    <div class="field"><label for="s-api-base">API base URL</label><input id="s-api-base" placeholder="https://…/v1"></div>
+    <div class="field"><label for="s-api-key">API key (stored only on this phone)</label><input id="s-api-key" type="password" autocomplete="off"></div>
+    <div class="field"><label for="s-api-model">Model name</label><input id="s-api-model"></div>
+  </div>
+
+  <h3>Personality</h3>
+  <div class="field">
+    <label for="s-persona">Who Maya is (her system prompt)</label>
+    <textarea id="s-persona" rows="8"></textarea>
+  </div>
+  <button id="btn-persona-reset" class="btn">Reset to default</button>
+
+  <h3>Voice</h3>
+  <div class="field"><label for="s-voice">Voice</label><select id="s-voice"></select></div>
+  <p class="hint">Want a better voice? Android Settings → Text-to-speech → Google → Install voice data → English (US), then pick a female voice here.</p>
+  <div class="field"><label for="s-rate">Speed <span id="rate-val"></span></label><input id="s-rate" type="range" min="0.7" max="1.4" step="0.05"></div>
+  <div class="field"><label for="s-pitch">Pitch <span id="pitch-val"></span></label><input id="s-pitch" type="range" min="0.7" max="1.4" step="0.05"></div>
+  <div class="row"><button id="btn-test-voice" class="btn">▶ Test voice</button></div>
+  <label class="toggle"><span>Speak replies when I type</span><input type="checkbox" id="s-speak"></label>
+  <label class="toggle"><span>Let me talk over Maya (experimental)</span><input type="checkbox" id="s-barge"></label>
+  <p class="hint">Off = Maya finishes talking, then listens (most reliable). Tap the orb or mic to cut her off anytime.</p>
+
+  <h3>Memory</h3>
+  <label class="toggle"><span>Remember things about me</span><input type="checkbox" id="s-mem-on"></label>
+  <div class="field">
+    <label for="s-memory">What Maya remembers (editable)</label>
+    <textarea id="s-memory" rows="6" placeholder="Nothing yet"></textarea>
+  </div>
+  <div class="row">
+    <button id="btn-clear-chat" class="btn danger">Clear chat</button>
+    <button id="btn-clear-mem" class="btn danger">Clear memory</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button id="btn-export" class="btn">Export backup</button>
+    <button id="btn-import" class="btn">Import backup</button>
+    <input id="import-file" type="file" accept="application/json" class="hidden">
+  </div>
+
+  <h3>Security</h3>
+  <div class="field"><input id="s-pin-old" type="password" inputmode="numeric" placeholder="Current PIN"></div>
+  <div class="field"><input id="s-pin-new" type="password" inputmode="numeric" placeholder="New PIN"></div>
+  <div class="row"><button id="btn-change-pin" class="btn">Change PIN</button></div>
+  <label class="toggle"><span>Auto-lock after 5 min in background</span><input type="checkbox" id="s-autolock"></label>
+
+  <button id="btn-save" class="primary" style="margin-top:26px">Save</button>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
