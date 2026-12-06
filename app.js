@@ -16,6 +16,7 @@ const DEFAULT_PERSONA = `You are Maya, the user's personal companion. You talk l
 const DEFAULTS = {
   brain: 'local', localModel: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', customModel: '',
   apiBase: '', apiKey: '', apiModel: '',
+  twiggUrl: '', twiggToken: '', twiggModel: 'claude-opus-5', twiggNamespace: 'maya',
   persona: DEFAULT_PERSONA, voice: '', rate: 1.05, pitch: 1.05,
   speakTyped: true, bargeIn: false, memoryOn: true, autoLock: true,
   historyLimit: 30, lang: 'en-US',
@@ -128,7 +129,7 @@ document.addEventListener('visibilitychange', () => {
   else if (cfg.autoLock && hiddenAt && Date.now() - hiddenAt > 5 * 60 * 1000 && !$('app').classList.contains('hidden')) lock();
 });
 
-// ---------- brain (on-device WebLLM or OpenAI-compatible API) ----------
+// ---------- brain (on-device WebLLM, OpenAI-compatible API, or Twigg) ----------
 let webllm = null, engine = null, engineModel = null, engineLoading = null;
 const localModelId = () => cfg.localModel === 'custom' ? cfg.customModel.trim() : cfg.localModel;
 
@@ -155,7 +156,65 @@ async function ensureLocal() {
   return engineLoading;
 }
 
-async function* streamReply(messages, signal, maxTokens = 350) {
+// Twigg keeps the conversation on its side, so each turn sends only the newest
+// message (plus Maya's persona and memory as a per-turn system prompt).
+// Calls go through your own proxy (twigg-proxy/), which holds the Twigg key.
+const randomId = (n = 16) => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
+function twiggChatId(kind = 'main') {
+  const k = kind === 'main' ? 'twiggChat' : 'twiggChat:' + kind;
+  let id = LS.get(k, ''); if (!id) { id = `maya-${kind}-${randomId(12)}`; LS.set(k, id); }
+  return id;
+}
+function resetTwiggChats() { LS.del('twiggChat'); LS.del('twiggChat:memory'); }
+
+async function* twiggStream(messages, signal, maxTokens, chatId) {
+  const base = (cfg.twiggUrl || '').trim().replace(/\/+$/, '');
+  if (!base || !cfg.twiggToken || !cfg.twiggModel) throw new Error('Set the Twigg proxy URL, app token and model in Settings.');
+  const ns = (cfg.twiggNamespace || '').trim().toLowerCase();
+  const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+  const last = [...messages].reverse().find(m => m.role === 'user');
+  if (!last) throw new Error('Nothing to send.');
+  const path = `/api/v1/chats/external/${encodeURIComponent(chatId)}`;
+  const headers = { 'Content-Type': 'application/json', 'X-Maya-Token': cfg.twiggToken };
+  const res = await fetch(base + path + '/responses', {
+    method: 'POST', signal, headers,
+    body: JSON.stringify({
+      model: cfg.twiggModel, max_tokens: maxTokens, idempotency_key: randomId(16),
+      input: [{ type: 'prompt', text: last.content }],
+      ...(system ? { system } : {}),
+      chat: { title: 'Maya', ...(ns ? { namespace: ns } : {}) },
+    }),
+  });
+  if (!res.ok) {
+    let msg = (await res.text()).slice(0, 300);
+    try { const e = JSON.parse(msg).error; if (e) msg = `${e.code}: ${e.message}`; } catch {}
+    throw new Error(`Twigg error ${res.status}: ${msg}`);
+  }
+  // Dropping the connection doesn't stop a Twigg run, so tell it to stop when Maya is cut off.
+  const onAbort = () => fetch(base + path + '/abort', { method: 'POST', headers }).catch(() => {});
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '', event = '';
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1);
+        if (!line) { event = ''; continue; }
+        if (line.startsWith('event:')) { event = line.slice(6).trim(); continue; }
+        if (!line.startsWith('data:')) continue;
+        let data; try { data = JSON.parse(line.slice(5).trim()); } catch { continue; }
+        if (event === 'delta' && data.kind === 'text' && data.text) yield data.text;
+        else if (event === 'error') throw new Error(`Twigg error: ${data.message || data.code || 'unknown'}`);
+        else if (event === 'done') return;
+      }
+    }
+  } finally { signal.removeEventListener('abort', onAbort); }
+}
+
+async function* streamReply(messages, signal, maxTokens = 350, twiggChat = 'main') {
+  if (cfg.brain === 'twigg') { yield* twiggStream(messages, signal, maxTokens, twiggChatId(twiggChat)); return; }
   if (cfg.brain === 'local') {
     const eng = await ensureLocal();
     const chunks = await eng.chat.completions.create({ messages, stream: true, temperature: 0.9, top_p: 0.95, max_tokens: maxTokens });
@@ -187,7 +246,8 @@ async function* streamReply(messages, signal, maxTokens = 350) {
   }
 }
 async function completeText(messages, maxTokens) {
-  let out = ''; for await (const t of streamReply(messages, new AbortController().signal, maxTokens)) out += t; return out;
+  // On Twigg, memory updates use their own chat so they don't end up in the conversation.
+  let out = ''; for await (const t of streamReply(messages, new AbortController().signal, maxTokens, 'memory')) out += t; return out;
 }
 
 function buildMessages() {
@@ -413,6 +473,8 @@ function fillSettings() {
   $('s-local-model').value = cfg.localModel;
   $('s-custom-model').value = cfg.customModel;
   $('s-api-base').value = cfg.apiBase; $('s-api-key').value = cfg.apiKey; $('s-api-model').value = cfg.apiModel;
+  $('s-twigg-url').value = cfg.twiggUrl; $('s-twigg-token').value = cfg.twiggToken;
+  $('s-twigg-model').value = cfg.twiggModel; $('s-twigg-ns').value = cfg.twiggNamespace;
   $('s-persona').value = cfg.persona;
   $('s-voice').value = cfg.voice;
   $('s-rate').value = cfg.rate; $('s-pitch').value = cfg.pitch;
@@ -424,6 +486,7 @@ function fillSettings() {
 function syncSettingsUI() {
   $('brain-local').classList.toggle('hidden', $('s-brain').value !== 'local');
   $('brain-api').classList.toggle('hidden', $('s-brain').value !== 'api');
+  $('brain-twigg').classList.toggle('hidden', $('s-brain').value !== 'twigg');
   $('custom-wrap').classList.toggle('hidden', $('s-local-model').value !== 'custom');
   $('rate-val').textContent = Number($('s-rate').value).toFixed(2) + '×';
   $('pitch-val').textContent = Number($('s-pitch').value).toFixed(2);
@@ -440,9 +503,14 @@ $('btn-test-voice').onclick = () => {
   Object.assign(cfg, old);
 };
 $('btn-save').onclick = () => {
+  const ns = $('s-twigg-ns').value.trim().toLowerCase();
+  if (ns && !/^[a-z0-9_-]{1,64}(\/[a-z0-9_-]{1,64})*$/.test(ns)) { toast('Twigg namespace: lowercase letters, digits, _ and - only (use / between parts).'); return; }
+  if (ns !== cfg.twiggNamespace) resetTwiggChats(); // a Twigg chat's namespace can't change
   Object.assign(cfg, {
     brain: $('s-brain').value, localModel: $('s-local-model').value, customModel: $('s-custom-model').value.trim(),
     apiBase: $('s-api-base').value.trim(), apiKey: $('s-api-key').value.trim(), apiModel: $('s-api-model').value.trim(),
+    twiggUrl: $('s-twigg-url').value.trim(), twiggToken: $('s-twigg-token').value.trim(),
+    twiggModel: $('s-twigg-model').value.trim(), twiggNamespace: ns,
     persona: $('s-persona').value.trim() || DEFAULT_PERSONA, voice: $('s-voice').value,
     rate: +$('s-rate').value, pitch: +$('s-pitch').value,
     speakTyped: $('s-speak').checked, bargeIn: $('s-barge').checked,
@@ -453,10 +521,10 @@ $('btn-save').onclick = () => {
   $('settings').classList.add('hidden'); toast('Saved');
   if (cfg.brain === 'local') ensureLocal().catch(e => toast(e.message, 6000));
 };
-$('btn-clear-chat').onclick = () => { if (confirm('Delete the whole chat history?')) { interrupt(); history = []; saveHistory(); renderHistory(); toast('Chat cleared'); } };
+$('btn-clear-chat').onclick = () => { if (confirm('Delete the whole chat history?')) { interrupt(); history = []; saveHistory(); resetTwiggChats(); renderHistory(); toast('Chat cleared'); } };
 $('btn-clear-mem').onclick = () => { if (confirm("Wipe everything Maya remembers about you?")) { memory = ''; LS.set('memory', ''); $('s-memory').value = ''; toast('Memory cleared'); } };
 $('btn-export').onclick = () => {
-  const { apiKey, ...safeCfg } = cfg;
+  const { apiKey, twiggToken, ...safeCfg } = cfg;
   const blob = new Blob([JSON.stringify({ app: 'maya', v: 1, cfg: safeCfg, history, memory }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = `maya-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
@@ -467,7 +535,8 @@ $('import-file').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;
   try {
     const d = JSON.parse(await f.text()); if (d.app !== 'maya') throw new Error();
-    cfg = { ...DEFAULTS, ...d.cfg, apiKey: cfg.apiKey }; history = d.history || []; memory = d.memory || '';
+    cfg = { ...DEFAULTS, ...d.cfg, apiKey: cfg.apiKey, twiggToken: cfg.twiggToken }; history = d.history || []; memory = d.memory || '';
+    resetTwiggChats();
     LS.set('cfg', cfg); saveHistory(); LS.set('memory', memory);
     fillSettings(); renderHistory(); toast('Backup restored');
   } catch { toast("That file isn't a Maya backup."); }

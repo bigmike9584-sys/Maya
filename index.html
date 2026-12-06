@@ -151,6 +151,7 @@
     <select id="s-brain">
       <option value="local">On this phone (free, private, offline after download)</option>
       <option value="api">Online API (any OpenAI-compatible endpoint)</option>
+      <option value="twigg">Twigg (online, through your own proxy)</option>
     </select>
   </div>
   <div id="brain-local">
@@ -173,6 +174,13 @@
     <div class="field"><label for="s-api-base">API base URL</label><input id="s-api-base" placeholder="https://…/v1"></div>
     <div class="field"><label for="s-api-key">API key (stored only on this phone)</label><input id="s-api-key" type="password" autocomplete="off"></div>
     <div class="field"><label for="s-api-model">Model name</label><input id="s-api-model"></div>
+  </div>
+  <div id="brain-twigg" class="hidden">
+    <div class="field"><label for="s-twigg-url">Twigg proxy URL</label><input id="s-twigg-url" placeholder="https://maya-twigg-proxy.….workers.dev"></div>
+    <div class="field"><label for="s-twigg-token">App token (the APP_TOKEN you set on the proxy)</label><input id="s-twigg-token" type="password" autocomplete="off"></div>
+    <div class="field"><label for="s-twigg-model">Model (a name from Twigg's model list)</label><input id="s-twigg-model" placeholder="claude-opus-5"></div>
+    <div class="field"><label for="s-twigg-ns">Namespace</label><input id="s-twigg-ns" placeholder="maya"></div>
+    <p class="hint">Twigg stores this conversation on its servers, so chats in this mode don't stay only on your phone. Your Twigg key lives on the proxy, never in the app. See twigg-proxy/README.md.</p>
   </div>
 
   <h3>Personality</h3>
