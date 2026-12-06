@@ -1,5 +1,5 @@
 // Maya service worker: lets the app open offline and caches the on-device AI library.
-const CACHE = 'maya-v1';
+const CACHE = 'maya-v2';
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {

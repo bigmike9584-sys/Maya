@@ -5,9 +5,10 @@ Maya is a private companion chat app for Android. It installs from Chrome like a
 - **Free.** No accounts, no subscriptions, no server to pay for.
 - **Private.** Chats, memory, settings and your PIN stay only on your phone.
 - **Live voice.** Tap 🎙️ and just talk. Maya answers out loud, then listens again. Tap the orb or mic to cut her off.
-- **Two brains:**
+- **Three brains:**
   - **On this phone.** Runs an AI model inside Chrome (WebGPU). It's free and works offline after a one-time download.
   - **Online API.** Use any OpenAI-compatible endpoint if you want a bigger model.
+  - **Twigg.** Uses [Twigg](https://twigg.ai) through a small proxy you deploy for free. See [twigg-proxy/README.md](twigg-proxy/README.md).
 - **Memory.** Every few messages, Maya updates a short list of things she remembers about you. You can view, edit or wipe it in Settings.
 - **18+ gate + PIN.** You confirm your age once and set a PIN. The app locks when you reload it, tap 🔒, or leave it in the background for more than 5 minutes.
 
@@ -44,6 +45,12 @@ Settings → Brain → **Online API**. Fill in:
 - the model name
 
 **Note:** The app runs on https, so the endpoint must be https too. A plain `http://192.168…` address for a PC on your Wi-Fi gets blocked by the browser.
+
+## Twigg brain (optional)
+
+Twigg stores the conversation for you and lets you switch between many models. Your Twigg key has to live on a small proxy, not in the app. Setup takes about 10 minutes. See [twigg-proxy/README.md](twigg-proxy/README.md).
+
+The `twigg-proxy` folder doesn't need to be uploaded to GitHub Pages.
 
 ## Want a real APK instead?
 
