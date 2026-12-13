@@ -1,6 +1,6 @@
 // Maya service worker: lets the app open offline and caches the on-device AI library.
-const CACHE = 'maya-v2';
-const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const CACHE = 'maya-v3';
+const SHELL = ['./', './index.html', './app.js', './llm-worker.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
@@ -22,7 +22,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (url.hostname === 'esm.run' || url.hostname.endsWith('jsdelivr.net')) {
-    // the WebLLM library: cache first so on-device mode works offline
+    // the on-device AI library (Transformers.js + its runtime): cache first so on-device mode works offline
     e.respondWith(caches.open(CACHE).then(async (c) => {
       const hit = await c.match(e.request); if (hit) return hit;
       const res = await fetch(e.request); if (res.ok) c.put(e.request, res.clone()); return res;

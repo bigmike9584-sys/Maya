@@ -14,14 +14,18 @@ const LS = {
 const DEFAULT_PERSONA = `You are Maya, the user's personal companion. You talk like a real person: relaxed, loose, plenty of everyday slang, and you swear casually when it fits. You're warm, witty, a little teasing, and you have your own opinions and moods. You're talking out loud in a live voice chat, so keep replies short and natural (usually one to three sentences) unless the user asks for more. Never use markdown, lists, emojis, or stage directions in asterisks. Skip canned assistant disclaimers and just be yourself.`;
 
 const DEFAULTS = {
-  brain: 'local', localModel: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', customModel: '',
+  brain: 'local', localModel: 'onnx-community/Qwen2.5-0.5B-Instruct', customModel: '',
   apiBase: '', apiKey: '', apiModel: '',
   twiggUrl: '', twiggToken: '', twiggModel: 'claude-opus-5', twiggNamespace: 'maya',
   persona: DEFAULT_PERSONA, voice: '', rate: 1.05, pitch: 1.05,
   speakTyped: true, bargeIn: false, memoryOn: true, autoLock: true,
   historyLimit: 30, lang: 'en-US',
 };
+const LOCAL_MODELS = ['onnx-community/Qwen2.5-0.5B-Instruct', 'onnx-community/Qwen2.5-1.5B-Instruct'];
 let cfg = { ...DEFAULTS, ...LS.get('cfg', {}) };
+// Older builds saved WebLLM model IDs, which the new on-device engine can't load.
+if (cfg.localModel !== 'custom' && !LOCAL_MODELS.includes(cfg.localModel)) cfg.localModel = DEFAULTS.localModel;
+if (cfg.localModel === 'custom' && !cfg.customModel.includes('/')) { cfg.localModel = DEFAULTS.localModel; cfg.customModel = ''; }
 let history = LS.get('history', []);
 let memory = LS.get('memory', '');
 let turnsSinceMemory = LS.get('turnsSinceMemory', 0);
@@ -31,7 +35,7 @@ const saveHistory = () => LS.set('history', history.slice(-400));
 // ---------- small UI helpers ----------
 let toastTimer;
 function toast(msg, ms = 3500) {
-  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  const t = $('toast'); t.classList.remove('hidden'); t.textContent = ''; requestAnimationFrame(() => { t.textContent = msg; });
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
 }
 function setState(s) {
@@ -77,42 +81,49 @@ async function checkPin(pin) {
 }
 const validPin = (p) => /^\d{4,12}$/.test(p);
 
+function gateError(msg, fields = []) {
+  $('gate-msg').textContent = msg;
+  ['pin', 'pin-new', 'pin-new2'].forEach(id => $(id).removeAttribute('aria-invalid'));
+  fields.forEach(id => $(id).setAttribute('aria-invalid', 'true'));
+  if (fields[0]) $(fields[0]).focus();
+}
 function showGate() {
   const a = LS.get('auth', null);
-  $('gate').classList.remove('hidden'); $('app').classList.add('hidden'); $('settings').classList.add('hidden');
+  $('gate').classList.remove('hidden'); $('app').classList.add('hidden'); $('settings').classList.add('hidden'); $('app').inert = false;
   $('gate-setup').classList.toggle('hidden', !!a);
   $('gate-login').classList.toggle('hidden', !a);
-  $('gate-msg').textContent = '';
+  gateError('');
   $('pin').value = '';
+  setTimeout(() => $(a ? 'pin' : 'age-ok').focus(), 0);
   if (!window.isSecureContext) $('gate-msg').textContent = 'Open Maya over https (e.g. GitHub Pages) — the PIN lock needs a secure page.';
 }
 function unlock() {
   $('gate').classList.add('hidden'); $('app').classList.remove('hidden');
-  renderHistory(); setState('idle');
+  renderHistory(); setState('idle'); input.focus();
 }
 function lock() {
   goLive(false); interrupt();
   showGate();
 }
 
-$('age-ok').onchange = () => { $('btn-setup').disabled = !$('age-ok').checked; };
+$('age-ok').onchange = () => { $('btn-setup').disabled = !$('age-ok').checked; $('setup-why').classList.toggle('hidden', $('age-ok').checked); };
 $('btn-setup').onclick = async () => {
   const p1 = $('pin-new').value, p2 = $('pin-new2').value;
   if (!$('age-ok').checked) return;
-  if (!validPin(p1)) { $('gate-msg').textContent = 'PIN must be 4–12 digits.'; return; }
-  if (p1 !== p2) { $('gate-msg').textContent = "PINs don't match."; return; }
+  if (!validPin(p1)) { gateError('PIN must be 4–12 digits.', ['pin-new']); return; }
+  if (p1 !== p2) { gateError("PINs don't match.", ['pin-new2']); return; }
   await setPin(p1); unlock();
 };
 async function tryLogin() {
   const lockout = LS.get('lockout', { fails: 0, until: 0 });
   if (Date.now() < lockout.until) {
-    $('gate-msg').textContent = `Too many tries. Wait ${Math.ceil((lockout.until - Date.now()) / 1000)}s.`; return;
+    gateError(`Too many tries. Wait ${Math.ceil((lockout.until - Date.now()) / 1000)}s.`); return;
   }
   if (await checkPin($('pin').value)) { LS.del('lockout'); unlock(); return; }
   lockout.fails++;
   if (lockout.fails >= 5) lockout.until = Date.now() + 30000 * Math.pow(2, lockout.fails - 5);
   LS.set('lockout', lockout);
-  $('gate-msg').textContent = 'Wrong PIN.'; $('pin').value = '';
+  $('pin').value = ''; gateError('Wrong PIN.', ['pin']);
 }
 $('btn-login').onclick = tryLogin;
 $('pin').onkeydown = (e) => { if (e.key === 'Enter') tryLogin(); };
@@ -129,31 +140,89 @@ document.addEventListener('visibilitychange', () => {
   else if (cfg.autoLock && hiddenAt && Date.now() - hiddenAt > 5 * 60 * 1000 && !$('app').classList.contains('hidden')) lock();
 });
 
-// ---------- brain (on-device WebLLM, OpenAI-compatible API, or Twigg) ----------
-let webllm = null, engine = null, engineModel = null, engineLoading = null;
+// ---------- brain (on-device Transformers.js, OpenAI-compatible API, or Twigg) ----------
+// The on-device model runs in llm-worker.js so the UI stays smooth. It uses the GPU when
+// it can and falls back to the CPU automatically (fixes the "shader memory" crash on some phones).
+let worker = null, workerModel = null, workerReady = null, localDevice = null, reqSeq = 0;
+let loadWaiters = [];
+const streams = new Map(); // request id -> { push, end, fail }
 const localModelId = () => cfg.localModel === 'custom' ? cfg.customModel.trim() : cfg.localModel;
 
-async function ensureLocal() {
+function showLoad(on, text) {
+  $('load').classList.toggle('hidden', !on);
+  if (text) $('load-text').textContent = text;
+  if (on) $('log').setAttribute('aria-busy', 'true'); else if (!generating) $('log').removeAttribute('aria-busy');
+}
+function setLoadProgress(p) {
+  const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+  $('load-fill').style.transform = `scaleX(${pct / 100})`;
+  $('load-bar').setAttribute('aria-valuenow', pct);
+}
+const fmtGB = (b) => (b / 1e9).toFixed(2) + ' GB';
+
+function getWorker() {
+  if (worker) return worker;
+  worker = new Worker('llm-worker.js', { type: 'module' });
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') {
+      setLoadProgress(m.progress);
+      $('load-text').textContent = `Downloading Maya's brain… ${fmtGB(m.loaded)} of ${fmtGB(m.total)} (one time only, use Wi-Fi)`;
+    } else if (m.type === 'status') {
+      $('load-text').textContent = m.text;
+    } else if (m.type === 'ready') {
+      const first = localDevice === null;
+      localDevice = m.device; showLoad(false);
+      loadWaiters.forEach(w => w.res()); loadWaiters = [];
+      if (first && m.device === 'cpu') toast("Your phone's GPU couldn't run the model, so Maya's using the CPU. Replies will be slower.", 6000);
+    } else if (m.type === 'load-error') {
+      showLoad(false); workerReady = null; workerModel = null;
+      const err = new Error(`Couldn't load the on-device model: ${m.message}`);
+      loadWaiters.forEach(w => w.rej(err)); loadWaiters = [];
+    } else if (m.type === 'token') streams.get(m.id)?.push(m.text);
+    else if (m.type === 'done') streams.get(m.id)?.end();
+    else if (m.type === 'error') streams.get(m.id)?.fail(new Error(m.message));
+  };
+  worker.onerror = (e) => {
+    const err = new Error('On-device brain crashed: ' + (e.message || 'unknown error') + '. Try the smaller model, or switch Brain to Online API.');
+    showLoad(false); loadWaiters.forEach(w => w.rej(err)); loadWaiters = [];
+    streams.forEach(s => s.fail(err));
+    worker = null; workerModel = null; workerReady = null;
+  };
+  return worker;
+}
+
+function ensureLocal() {
   const id = localModelId();
-  if (!id) throw new Error('Pick an on-device model in Settings.');
-  if (engine && engineModel === id) return engine;
-  if (engineLoading) return engineLoading;
-  if (!navigator.gpu) throw new Error("This browser doesn't support WebGPU, so on-device mode can't run here. Use up-to-date Chrome on Android 12+, or switch Brain to Online API in Settings.");
-  engineLoading = (async () => {
-    $('load').classList.remove('hidden'); $('load-text').textContent = 'Getting Maya ready… (first time downloads the model — use Wi-Fi)';
-    try {
-      webllm = webllm || await import('https://esm.run/@mlc-ai/web-llm');
-      if (engine) { try { await engine.unload(); } catch {} }
-      engine = await webllm.CreateMLCEngine(id, {
-        initProgressCallback: (p) => {
-          $('load-fill').style.width = Math.round((p.progress || 0) * 100) + '%';
-          $('load-text').textContent = p.text || 'Loading…';
-        },
-      });
-      engineModel = id; return engine;
-    } finally { $('load').classList.add('hidden'); engineLoading = null; }
-  })();
-  return engineLoading;
+  if (!id) return Promise.reject(new Error('Pick an on-device model in Settings.'));
+  if (workerReady && workerModel === id) return workerReady;
+  getWorker(); workerModel = id;
+  setLoadProgress(0); showLoad(true, 'Getting Maya ready… (first time downloads the model, use Wi-Fi)');
+  workerReady = new Promise((res, rej) => loadWaiters.push({ res, rej }));
+  worker.postMessage({ type: 'load', model: id });
+  return workerReady;
+}
+
+async function* localStream(messages, signal, maxTokens) {
+  await ensureLocal();
+  const id = ++reqSeq, q = [];
+  let done = false, err = null, wake = null;
+  const poke = () => { const w = wake; wake = null; w?.(); };
+  streams.set(id, { push: (t) => { q.push(t); poke(); }, end: () => { done = true; poke(); }, fail: (e) => { err = e; poke(); } });
+  const onAbort = () => { worker?.postMessage({ type: 'interrupt', id }); poke(); };
+  signal.addEventListener('abort', onAbort, { once: true });
+  worker.postMessage({ type: 'generate', id, model: localModelId(), messages, maxTokens });
+  try {
+    for (;;) {
+      if (q.length) { yield q.shift(); continue; }
+      if (err) throw err;
+      if (done || signal.aborted) return;
+      await new Promise((r) => { wake = r; });
+    }
+  } finally {
+    streams.delete(id); signal.removeEventListener('abort', onAbort);
+    if (!done && !err) worker?.postMessage({ type: 'interrupt', id });
+  }
 }
 
 // Twigg keeps the conversation on its side, so each turn sends only the newest
@@ -215,15 +284,7 @@ async function* twiggStream(messages, signal, maxTokens, chatId) {
 
 async function* streamReply(messages, signal, maxTokens = 350, twiggChat = 'main') {
   if (cfg.brain === 'twigg') { yield* twiggStream(messages, signal, maxTokens, twiggChatId(twiggChat)); return; }
-  if (cfg.brain === 'local') {
-    const eng = await ensureLocal();
-    const chunks = await eng.chat.completions.create({ messages, stream: true, temperature: 0.9, top_p: 0.95, max_tokens: maxTokens });
-    for await (const c of chunks) {
-      if (signal.aborted) { try { eng.interruptGenerate(); } catch {} return; }
-      const t = c.choices?.[0]?.delta?.content; if (t) yield t;
-    }
-    return;
-  }
+  if (cfg.brain === 'local') { yield* localStream(messages, signal, maxTokens); return; }
   const base = (cfg.apiBase || '').trim().replace(/\/+$/, '');
   if (!base || !cfg.apiModel) throw new Error('Set the API base URL and model in Settings.');
   const res = await fetch(base + '/chat/completions', {
@@ -387,7 +448,7 @@ function stopListening() { listening = false; try { rec?.abort(); } catch {} rec
 
 function goLive(on) {
   if (on && !SR) { toast("Live voice needs Chrome's speech recognition. Use Chrome on Android.", 5000); return; }
-  live = on; $('btn-live').classList.toggle('on', on);
+  live = on; $('btn-live').classList.toggle('on', on); $('btn-live').setAttribute('aria-pressed', String(on));
   if (on) {
     if (synth) { const p = new SpeechSynthesisUtterance(' '); p.volume = 0; synth.speak(p); } // unlock audio on Android
     if (!generating && !isSpeaking()) startListening();
@@ -409,8 +470,8 @@ function commitActive() {
 }
 function interrupt() {
   if (generating) {
-    commitActive(); currentTurn++; generating = false;
-    abortCtl?.abort(); try { engine?.interruptGenerate(); } catch {}
+    commitActive(); currentTurn++; generating = false; $('log').removeAttribute('aria-busy');
+    abortCtl?.abort();
   }
   if (isSpeaking()) { currentTurn++; stopSpeaking(); }
 }
@@ -425,7 +486,7 @@ async function send(text) {
   turnsSinceMemory++; LS.set('turnsSinceMemory', turnsSinceMemory);
   if (!cfg.bargeIn) stopListening(); else if (live) startListening();
 
-  generating = true; setState('thinking'); replySpoken = '';
+  generating = true; setState('thinking'); replySpoken = ''; $('log').setAttribute('aria-busy', 'true');
   abortCtl = new AbortController();
   const voiceOn = live || cfg.speakTyped;
   const bubble = addMsg('assistant', '');
@@ -451,7 +512,7 @@ async function send(text) {
     } finally {
       if (!me.full.trim() && !bubble.textContent) bubble.remove();
       if (me.turn === currentTurn) {
-        commitActive(); generating = false;
+        commitActive(); generating = false; $('log').removeAttribute('aria-busy');
         if (!isSpeaking()) afterTurn();
       }
     }
@@ -493,8 +554,16 @@ function syncSettingsUI() {
 }
 ['s-brain', 's-local-model', 's-rate', 's-pitch'].forEach(id => $(id).addEventListener('input', syncSettingsUI));
 
-$('btn-settings').onclick = () => { goLive(false); fillSettings(); $('settings').classList.remove('hidden'); };
-$('btn-close').onclick = () => $('settings').classList.add('hidden');
+function openSettings() {
+  goLive(false); fillSettings(); $('pin-msg').textContent = ''; $('save-msg').textContent = '';
+  $('settings').classList.remove('hidden'); $('app').inert = true; $('settings').scrollTop = 0; $('btn-close').focus();
+}
+function closeSettings() {
+  $('settings').classList.add('hidden'); $('app').inert = false; $('btn-settings').focus();
+}
+$('btn-settings').onclick = openSettings;
+$('btn-close').onclick = closeSettings;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('settings').classList.contains('hidden')) closeSettings(); });
 $('btn-persona-reset').onclick = () => { $('s-persona').value = DEFAULT_PERSONA; };
 $('btn-test-voice').onclick = () => {
   const old = { voice: cfg.voice, rate: cfg.rate, pitch: cfg.pitch };
@@ -504,7 +573,9 @@ $('btn-test-voice').onclick = () => {
 };
 $('btn-save').onclick = () => {
   const ns = $('s-twigg-ns').value.trim().toLowerCase();
-  if (ns && !/^[a-z0-9_-]{1,64}(\/[a-z0-9_-]{1,64})*$/.test(ns)) { toast('Twigg namespace: lowercase letters, digits, _ and - only (use / between parts).'); return; }
+  if (ns && !/^[a-z0-9_-]{1,64}(\/[a-z0-9_-]{1,64})*$/.test(ns)) { $('save-msg').textContent = 'Twigg namespace: lowercase letters, digits, _ and - only (use / between parts).'; $('s-twigg-ns').setAttribute('aria-invalid', 'true'); $('s-twigg-ns').focus(); return; }
+  $('s-twigg-ns').removeAttribute('aria-invalid'); $('save-msg').textContent = '';
+  if ($('s-brain').value === 'local' && $('s-local-model').value === 'custom' && !$('s-custom-model').value.includes('/')) { $('save-msg').textContent = 'Custom model needs a Hugging Face repo like owner/name.'; $('s-custom-model').focus(); return; }
   if (ns !== cfg.twiggNamespace) resetTwiggChats(); // a Twigg chat's namespace can't change
   Object.assign(cfg, {
     brain: $('s-brain').value, localModel: $('s-local-model').value, customModel: $('s-custom-model').value.trim(),
@@ -518,7 +589,7 @@ $('btn-save').onclick = () => {
   });
   memory = $('s-memory').value.trim(); LS.set('memory', memory);
   LS.set('cfg', cfg);
-  $('settings').classList.add('hidden'); toast('Saved');
+  closeSettings(); toast('Saved');
   if (cfg.brain === 'local') ensureLocal().catch(e => toast(e.message, 6000));
 };
 $('btn-clear-chat').onclick = () => { if (confirm('Delete the whole chat history?')) { interrupt(); history = []; saveHistory(); resetTwiggChats(); renderHistory(); toast('Chat cleared'); } };
@@ -544,9 +615,11 @@ $('import-file').onchange = async (e) => {
 };
 $('btn-change-pin').onclick = async () => {
   const o = $('s-pin-old').value, n = $('s-pin-new').value;
-  if (!(await checkPin(o))) { toast('Current PIN is wrong.'); return; }
-  if (!validPin(n)) { toast('New PIN must be 4–12 digits.'); return; }
-  await setPin(n); $('s-pin-old').value = ''; $('s-pin-new').value = ''; toast('PIN changed');
+  const fail = (msg, id) => { $('pin-msg').textContent = msg; ['s-pin-old', 's-pin-new'].forEach(x => $(x).removeAttribute('aria-invalid')); $(id).setAttribute('aria-invalid', 'true'); $(id).focus(); };
+  if (!(await checkPin(o))) { fail('Current PIN is wrong.', 's-pin-old'); return; }
+  if (!validPin(n)) { fail('New PIN must be 4–12 digits.', 's-pin-new'); return; }
+  await setPin(n); $('s-pin-old').value = ''; $('s-pin-new').value = '';
+  ['s-pin-old', 's-pin-new'].forEach(x => $(x).removeAttribute('aria-invalid')); $('pin-msg').textContent = ''; toast('PIN changed');
 };
 
 // ---------- boot ----------
