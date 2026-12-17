@@ -103,6 +103,8 @@ function unlock() {
 }
 function lock() {
   goLive(false); interrupt();
+  $('log').innerHTML = '';
+  ['s-api-key','s-twigg-token','s-pin-old','s-pin-new'].forEach(id => { const el = $(id); if (el) el.value = ''; });
   showGate();
 }
 
@@ -115,13 +117,14 @@ $('btn-setup').onclick = async () => {
   await setPin(p1); unlock();
 };
 async function tryLogin() {
-  const lockout = LS.get('lockout', { fails: 0, until: 0 });
+  const lockout = LS.get('lockout', { fails: 0, until: 0, at: 0 });
+  if (lockout.at && Date.now() - lockout.at > 60 * 60 * 1000) { lockout.fails = 0; lockout.until = 0; }
   if (Date.now() < lockout.until) {
     gateError(`Too many tries. Wait ${Math.ceil((lockout.until - Date.now()) / 1000)}s.`); return;
   }
   if (await checkPin($('pin').value)) { LS.del('lockout'); unlock(); return; }
-  lockout.fails++;
-  if (lockout.fails >= 5) lockout.until = Date.now() + 30000 * Math.pow(2, lockout.fails - 5);
+  lockout.fails++; lockout.at = Date.now();
+  if (lockout.fails >= 5) lockout.until = Date.now() + Math.min(15 * 60 * 1000, 30000 * Math.pow(2, lockout.fails - 5));
   LS.set('lockout', lockout);
   $('pin').value = ''; gateError('Wrong PIN.', ['pin']);
 }
@@ -236,6 +239,14 @@ function twiggChatId(kind = 'main') {
 }
 function resetTwiggChats() { LS.del('twiggChat'); LS.del('twiggChat:memory'); }
 
+function withTimeout(signal, ms) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(new Error('Request timed out. Check your connection and try again.')), ms);
+  const onAbort = () => ctl.abort(signal.reason);
+  if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+  return { signal: ctl.signal, done: () => { clearTimeout(t); signal.removeEventListener('abort', onAbort); } };
+}
+
 async function* twiggStream(messages, signal, maxTokens, chatId) {
   const base = (cfg.twiggUrl || '').trim().replace(/\/+$/, '');
   if (!base || !cfg.twiggToken || !cfg.twiggModel) throw new Error('Set the Twigg proxy URL, app token and model in Settings.');
@@ -245,15 +256,19 @@ async function* twiggStream(messages, signal, maxTokens, chatId) {
   if (!last) throw new Error('Nothing to send.');
   const path = `/api/v1/chats/external/${encodeURIComponent(chatId)}`;
   const headers = { 'Content-Type': 'application/json', 'X-Maya-Token': cfg.twiggToken };
-  const res = await fetch(base + path + '/responses', {
-    method: 'POST', signal, headers,
+  const timed = withTimeout(signal, 120000);
+  let res;
+  try {
+    res = await fetch(base + path + '/responses', {
+    method: 'POST', signal: timed.signal, headers,
     body: JSON.stringify({
       model: cfg.twiggModel, max_tokens: maxTokens, idempotency_key: randomId(16),
       input: [{ type: 'prompt', text: last.content }],
       ...(system ? { system } : {}),
       chat: { title: 'Maya', ...(ns ? { namespace: ns } : {}) },
     }),
-  });
+    });
+  } finally { timed.done(); }
   if (!res.ok) {
     let msg = (await res.text()).slice(0, 300);
     try { const e = JSON.parse(msg).error; if (e) msg = `${e.code}: ${e.message}`; } catch {}
@@ -287,11 +302,15 @@ async function* streamReply(messages, signal, maxTokens = 350, twiggChat = 'main
   if (cfg.brain === 'local') { yield* localStream(messages, signal, maxTokens); return; }
   const base = (cfg.apiBase || '').trim().replace(/\/+$/, '');
   if (!base || !cfg.apiModel) throw new Error('Set the API base URL and model in Settings.');
-  const res = await fetch(base + '/chat/completions', {
-    method: 'POST', signal,
+  const timed = withTimeout(signal, 120000);
+  let res;
+  try {
+    res = await fetch(base + '/chat/completions', {
+    method: 'POST', signal: timed.signal,
     headers: { 'Content-Type': 'application/json', ...(cfg.apiKey ? { Authorization: 'Bearer ' + cfg.apiKey } : {}) },
     body: JSON.stringify({ model: cfg.apiModel, messages, stream: true, temperature: 0.9, max_tokens: maxTokens }),
-  });
+    });
+  } finally { timed.done(); }
   if (!res.ok) throw new Error(`API error ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
   for (;;) {
@@ -308,13 +327,25 @@ async function* streamReply(messages, signal, maxTokens = 350, twiggChat = 'main
 }
 async function completeText(messages, maxTokens) {
   // On Twigg, memory updates use their own chat so they don't end up in the conversation.
-  let out = ''; for await (const t of streamReply(messages, new AbortController().signal, maxTokens, 'memory')) out += t; return out;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 180000);
+  try { let out = ''; for await (const tok of streamReply(messages, ctl.signal, maxTokens, 'memory')) out += tok; return out; }
+  finally { clearTimeout(t); }
 }
 
 function buildMessages() {
   let sys = cfg.persona.trim() || DEFAULT_PERSONA;
   if (cfg.memoryOn && memory.trim()) sys += `\n\nThings you remember about the user from earlier chats:\n${memory.trim()}`;
   let recent = history.slice(-cfg.historyLimit).map(m => ({ role: m.role, content: m.content }));
+  const budget = cfg.brain === 'local' ? 6000 : 24000;
+  let used = sys.length;
+  const kept = [];
+  for (let i = recent.length - 1; i >= 0; i--) {
+    used += recent[i].content.length;
+    if (used > budget && kept.length) break;
+    kept.unshift(recent[i]);
+  }
+  recent = kept;
   while (recent.length && recent[0].role !== 'user') recent.shift();
   return [{ role: 'system', content: sys }, ...recent];
 }
@@ -404,7 +435,7 @@ function takeSentences(buf, force) {
 
 // ---------- voice in (live mode) ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, live = false, listening = false;
+let rec = null, live = false, listening = false, recFails = 0;
 
 function wordsOf(s) { return s.toLowerCase().replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean); }
 function soundsLikeMaya(heard) {
@@ -420,7 +451,7 @@ function startListening() {
   let finalText = '';
   rec = new SR();
   rec.lang = cfg.lang; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 1;
-  rec.onresult = (e) => {
+  rec.onresult = (e) => { recFails = 0;
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const r = e.results[i]; if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript;
@@ -432,6 +463,7 @@ function startListening() {
     showInterim(heard);
   };
   rec.onerror = (e) => {
+    if (e.error !== 'no-speech' && e.error !== 'aborted') recFails++;
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
       goLive(false); toast('Mic is blocked. Allow microphone for this site in Chrome, then try again.', 5000);
     }
@@ -440,7 +472,10 @@ function startListening() {
     listening = false; rec = null; showInterim('');
     const t = finalText.trim();
     if (t && !((isSpeaking() || generating) && soundsLikeMaya(t))) { send(t); return; }
-    if (live) setTimeout(startListening, 200);
+    if (live) {
+      if (recFails >= 5) { goLive(false); toast('Live voice keeps failing. Check your connection, then tap the mic to try again.', 5000); return; }
+      setTimeout(startListening, Math.min(5000, 200 * Math.pow(2, recFails)));
+    }
   };
   try { rec.start(); listening = true; if (!isSpeaking() && !generating) setState('listening'); } catch { listening = false; }
 }
@@ -582,12 +617,12 @@ $('btn-save').onclick = () => {
     apiBase: $('s-api-base').value.trim(), apiKey: $('s-api-key').value.trim(), apiModel: $('s-api-model').value.trim(),
     twiggUrl: $('s-twigg-url').value.trim(), twiggToken: $('s-twigg-token').value.trim(),
     twiggModel: $('s-twigg-model').value.trim(), twiggNamespace: ns,
-    persona: $('s-persona').value.trim() || DEFAULT_PERSONA, voice: $('s-voice').value,
+    persona: ($('s-persona').value.trim() || DEFAULT_PERSONA).slice(0, 4000), voice: $('s-voice').value,
     rate: +$('s-rate').value, pitch: +$('s-pitch').value,
     speakTyped: $('s-speak').checked, bargeIn: $('s-barge').checked,
     memoryOn: $('s-mem-on').checked, autoLock: $('s-autolock').checked,
   });
-  memory = $('s-memory').value.trim(); LS.set('memory', memory);
+  memory = $('s-memory').value.trim().slice(0, 4000); LS.set('memory', memory);
   LS.set('cfg', cfg);
   closeSettings(); toast('Saved');
   if (cfg.brain === 'local') ensureLocal().catch(e => toast(e.message, 6000));
@@ -605,8 +640,18 @@ $('btn-import').onclick = () => $('import-file').click();
 $('import-file').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;
   try {
+    if (f.size > 5 * 1024 * 1024) throw new Error();
     const d = JSON.parse(await f.text()); if (d.app !== 'maya') throw new Error();
-    cfg = { ...DEFAULTS, ...d.cfg, apiKey: cfg.apiKey, twiggToken: cfg.twiggToken }; history = d.history || []; memory = d.memory || '';
+    if (!Array.isArray(d.history) || d.history.length > 400) throw new Error();
+    const cleanHistory = d.history.filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.length <= 20000)
+      .map(m => ({ role: m.role, content: m.content, t: typeof m.t === 'number' ? m.t : Date.now() }));
+    if (cleanHistory.length !== d.history.length) throw new Error();
+    if (typeof d.memory !== 'string' || d.memory.length > 20000) throw new Error();
+    const imported = (d.cfg && typeof d.cfg === 'object') ? d.cfg : {};
+    // Never take endpoint URLs from a backup: keys stay on this phone, so a
+    // crafted file must not be able to redirect them to another server.
+    cfg = { ...DEFAULTS, ...imported, apiKey: cfg.apiKey, twiggToken: cfg.twiggToken, apiBase: cfg.apiBase, twiggUrl: cfg.twiggUrl };
+    history = cleanHistory; memory = d.memory;
     resetTwiggChats();
     LS.set('cfg', cfg); saveHistory(); LS.set('memory', memory);
     fillSettings(); renderHistory(); toast('Backup restored');
