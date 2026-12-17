@@ -28,7 +28,7 @@ npx wrangler secret put APP_TOKEN       # make up a long random password
 
 **No computer?** In the Cloudflare dashboard, go to **Workers & Pages → Create → Create Worker** and replace the code with `worker.js`. Then add `TWIGG_API_KEY` and `APP_TOKEN` under **Settings → Variables and Secrets**, both as type *Secret*.
 
-To lock the proxy to your app, set the variable `ALLOWED_ORIGIN` to your app's address, for example `https://YOUR-USERNAME.github.io`.
+Set the variable `ALLOWED_ORIGIN` to your app's address, for example `https://YOUR-USERNAME.github.io`. The proxy refuses to run without it, so your token can't be used from other websites.
 
 ## 3. Point Maya at it
 
